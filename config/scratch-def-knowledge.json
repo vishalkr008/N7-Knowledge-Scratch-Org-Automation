@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schemas.salesforce.com/project-scratch-def.json",
+  "orgName": "Neuron7 Knowledge Scratch",
+  "edition": "Developer",
+  "language": "en_US",
+  "features": [
+    "Knowledge"
+  ],
+  "settings": {
+    "knowledgeSettings": {
+      "enableKnowledge": true,
+      "enableLightningKnowledge": true,
+      "defaultLanguage": "en_US"
+    },
+    "lightningExperienceSettings": {
+      "enableS1DesktopEnabled": true
+    }
+  }
+}

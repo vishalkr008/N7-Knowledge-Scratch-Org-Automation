@@ -3,44 +3,43 @@ name: Create Salesforce Knowledge Scratch Org
 on:
   workflow_dispatch:
     inputs:
-      org_alias:
-        description: Alias for the new scratch org
-        required: true
-        type: string
-        default: N7-Knowledge-Demo
       scratch_username:
-        description: Optional unique Salesforce username. Leave blank to generate one automatically.
+        description: "Custom Salesforce username (blank lets Salesforce generate one)"
         required: false
         type: string
-        default: ''
+        default: ""
       duration_days:
-        description: Scratch org lifetime (1-30 days)
+        description: "Scratch org lifetime"
         required: true
-        type: number
-        default: 30
+        type: choice
+        options:
+          - "1"
+          - "7"
+          - "14"
+          - "30"
+        default: "7"
 
 permissions:
   contents: read
 
 jobs:
-  create-scratch-org:
-    name: Create scratch org with Lightning Knowledge
+  create-knowledge-scratch-org:
+    name: Create and verify Knowledge scratch org
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    environment:
+      name: Salesforce-Scratch-Org
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: "24"
 
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli
 
-      - name: Authenticate to Dev Hub
+      - name: Authenticate to the selected Dev Hub (n7)
         shell: bash
         env:
           SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
@@ -48,7 +47,7 @@ jobs:
           set -euo pipefail
 
           if [[ -z "${SFDX_AUTH_URL:-}" ]]; then
-            echo "Missing GitHub repository secret: SFDX_AUTH_URL" >&2
+            echo "::error::SFDX_AUTH_URL is missing from the Salesforce-Scratch-Org environment."
             exit 1
           fi
 
@@ -61,82 +60,145 @@ jobs:
             --alias N7-DevHub \
             --set-default-dev-hub
 
-      - name: Create scratch org
-        id: create
+          rm -f "$AUTH_FILE"
+          trap - EXIT
+
+      - name: Create a temporary scratch-org definition
         shell: bash
         env:
-          ORG_ALIAS: ${{ inputs.org_alias }}
-          USERNAME_INPUT: ${{ inputs.scratch_username }}
+          REQUESTED_USERNAME: ${{ inputs.scratch_username }}
           DURATION_DAYS: ${{ inputs.duration_days }}
         run: |
           set -euo pipefail
 
-          if ! [[ "$DURATION_DAYS" =~ ^[0-9]+$ ]] || (( DURATION_DAYS < 1 || DURATION_DAYS > 30 )); then
-            echo "duration_days must be a whole number from 1 to 30." >&2
+          if ! [[ "$DURATION_DAYS" =~ ^(1|7|14|30)$ ]]; then
+            echo "::error::Invalid scratch-org duration."
             exit 1
           fi
 
-          if [[ -z "$ORG_ALIAS" ]]; then
-            echo "org_alias cannot be empty." >&2
+          if [[ -n "$REQUESTED_USERNAME" ]] && ! [[ "$REQUESTED_USERNAME" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+            echo "::error::Enter a valid email-style Salesforce username, or leave it blank."
             exit 1
           fi
 
-          if [[ -n "$USERNAME_INPUT" ]]; then
-            if ! [[ "$USERNAME_INPUT" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
-              echo "scratch_username must be in email format, for example dev1@example.com." >&2
-              exit 1
-            fi
-            SCRATCH_USERNAME="$USERNAME_INPUT"
+          cat > "$RUNNER_TEMP/scratch-def-knowledge.json" <<'JSON'
+          {
+            "orgName": "N7 Knowledge Scratch Org",
+            "edition": "Developer",
+            "features": [
+              "Knowledge"
+            ],
+            "settings": {
+              "knowledgeSettings": {
+                "enableKnowledge": true,
+                "enableLightningKnowledge": true
+              },
+              "lightningExperienceSettings": {
+                "enableS1DesktopEnabled": true
+              }
+            }
+          }
+          JSON
+
+          echo "DURATION_DAYS=$DURATION_DAYS" >> "$GITHUB_ENV"
+          if [[ -n "$REQUESTED_USERNAME" ]]; then
+            echo "CUSTOM_USERNAME_REQUESTED=true" >> "$GITHUB_ENV"
           else
-            SCRATCH_USERNAME="n7-${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}@scratch.example.com"
+            echo "CUSTOM_USERNAME_REQUESTED=false" >> "$GITHUB_ENV"
           fi
 
-          echo "Creating scratch org alias: $ORG_ALIAS"
-          echo "Scratch org admin username: $SCRATCH_USERNAME"
-          echo "Duration: $DURATION_DAYS days"
-
-          sf org create scratch \
-            --target-dev-hub N7-DevHub \
-            --definition-file config/scratch-def-knowledge.json \
-            --alias "$ORG_ALIAS" \
-            --username "$SCRATCH_USERNAME" \
-            --duration-days "$DURATION_DAYS" \
-            --wait 60 \
-            --set-default
-
-          echo "username=$SCRATCH_USERNAME" >> "$GITHUB_OUTPUT"
-
-      - name: Verify Lightning Knowledge
+      - name: Create scratch org using Dev Hub n7
         shell: bash
         env:
-          ORG_ALIAS: ${{ inputs.org_alias }}
-          SCRATCH_USERNAME: ${{ steps.create.outputs.username }}
-          DURATION_DAYS: ${{ inputs.duration_days }}
+          REQUESTED_USERNAME: ${{ inputs.scratch_username }}
+        run: |
+          set -euo pipefail
+
+          ORG_ALIAS="N7Knowledge-${GITHUB_RUN_ID}"
+          echo "ORG_ALIAS=$ORG_ALIAS" >> "$GITHUB_ENV"
+
+          CREATE_ARGS=(
+            --target-dev-hub N7-DevHub
+            --definition-file "$RUNNER_TEMP/scratch-def-knowledge.json"
+            --alias "$ORG_ALIAS"
+            --duration-days "$DURATION_DAYS"
+            --wait 60
+          )
+
+          if [[ -n "$REQUESTED_USERNAME" ]]; then
+            CREATE_ARGS+=(--username "$REQUESTED_USERNAME")
+          fi
+
+          sf org create scratch "${CREATE_ARGS[@]}"
+
+      - name: Verify Knowledge is available
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sf data query \
+            --target-org "$ORG_ALIAS" \
+            --use-tooling-api \
+            --query "SELECT QualifiedApiName FROM EntityDefinition WHERE QualifiedApiName = 'Knowledge__kav'" \
+            --json > "$RUNNER_TEMP/knowledge-check.json"
+
+          node <<'NODE'
+          const fs = require("node:fs");
+          const result = JSON.parse(
+            fs.readFileSync(`${process.env.RUNNER_TEMP}/knowledge-check.json`, "utf8")
+          );
+          const records = result.result?.records ?? [];
+
+          if (records.length === 0) {
+            console.error("Knowledge__kav was not found. Knowledge verification failed.");
+            process.exit(1);
+          }
+
+          console.log("PASS: Salesforce Knowledge object Knowledge__kav is available.");
+          NODE
+
+      - name: Publish scratch-org details
+        shell: bash
         run: |
           set -euo pipefail
 
           sf org display --target-org "$ORG_ALIAS" --json > "$RUNNER_TEMP/org-display.json"
 
-          sf data query \
-            --target-org "$ORG_ALIAS" \
-            --query "SELECT QualifiedApiName FROM EntityDefinition WHERE QualifiedApiName = 'Knowledge__kav'" \
-            --json > "$RUNNER_TEMP/knowledge-check.json"
-
           node <<'NODE'
-          const fs = require('node:fs');
-          const result = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/knowledge-check.json`, 'utf8'));
-          const records = result.result?.records ?? [];
-          if (records.length === 0) {
-            console.error('Knowledge__kav was not found. Check the Knowledge feature and settings in the scratch-org definition.');
-            process.exit(1);
-          }
-          console.log('Verified: Salesforce Knowledge object Knowledge__kav is available.');
-          const display = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/org-display.json`, 'utf8'));
-          const org = display.result ?? display;
-          const orgId = org.id ?? 'not returned';
-          const instanceUrl = org.instanceUrl ?? 'not returned';
+          const fs = require("node:fs");
+          const result = JSON.parse(
+            fs.readFileSync(`${process.env.RUNNER_TEMP}/org-display.json`, "utf8")
+          );
+          const org = result.result ?? result;
+
+          const alias = process.env.ORG_ALIAS;
+          const username = org.username ?? "not returned";
+          const orgId = org.id ?? "not returned";
+          const instanceUrl = org.instanceUrl ?? "not returned";
+          const duration = process.env.DURATION_DAYS;
+          const usernameMode = process.env.CUSTOM_USERNAME_REQUESTED === "true"
+            ? "Custom username supplied"
+            : "Salesforce-generated username";
+
+          console.log(`Alias: ${alias}`);
+          console.log(`Username: ${username}`);
           console.log(`Org ID: ${orgId}`);
           console.log(`Instance URL: ${instanceUrl}`);
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-            `## Scratch org created\n\n- Alias: ${process.env.ORG_ALIAS}\n- Username: ${process.env.SCRATCH_USERNAME}\n- Org ID: ${orgId}\n- URL: ${instanceUrl}\n- Knowledge: enabled (verified)\n- Lifetime: ${process.env.DURATION_DAYS} days\n`);
+          console.log("Knowledge: verified");
+
+          const summary = [
+            "## Salesforce Knowledge scratch org created",
+            "",
+            `- Dev Hub alias: N7-DevHub (selected Dev Hub: n7)`,
+            `- Scratch org alias: ${alias}`,
+            `- Username: ${username}`,
+            `- Username mode: ${usernameMode}`,
+            `- Org ID: ${orgId}`,
+            `- Instance URL: ${instanceUrl}`,
+            "- Knowledge: enabled and verified",
+            `- Lifetime: ${duration} days`,
+            ""
+          ].join("\n");
+
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
           NODE

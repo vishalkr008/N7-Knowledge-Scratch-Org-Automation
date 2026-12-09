@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       scratch_username:
-        description: "Custom Salesforce username (blank lets Salesforce generate one)"
+        description: "Optional custom Salesforce username in email format; leave blank for auto-generation"
         required: false
         type: string
         default: ""
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   create-knowledge-scratch-org:
-    name: Create and verify Knowledge scratch org
+    name: Create, configure, and email Knowledge scratch org
     runs-on: ubuntu-latest
     timeout-minutes: 75
     environment:
@@ -39,13 +39,37 @@ jobs:
       - name: Install Salesforce CLI
         run: npm install --global @salesforce/cli
 
+      - name: Validate required Environment secrets
+        shell: bash
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SCRATCH_ORG_PASSWORD: ${{ secrets.SCRATCH_ORG_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const required = ["ADMIN_EMAIL", "GMAIL_USER", "GMAIL_APP_PASSWORD", "SCRATCH_ORG_PASSWORD"];
+          const missing = required.filter((name) => !process.env[name]);
+          if (missing.length) {
+            console.error("Missing Salesforce-Scratch-Org Environment secrets: " + missing.join(", "));
+            process.exit(1);
+          }
+          const password = process.env.SCRATCH_ORG_PASSWORD;
+          if (password.length < 8 || !/[a-z]/.test(password) ||
+              !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+            console.error("SCRATCH_ORG_PASSWORD must be at least 8 characters and contain uppercase, lowercase, and numeric characters.");
+            process.exit(1);
+          }
+          console.log("PASS: Required email and password secrets are configured. Secret values are not displayed.");
+          NODE
+
       - name: Authenticate to the selected Dev Hub (n7)
         shell: bash
         env:
           SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
         run: |
           set -euo pipefail
-
           if [[ -z "${SFDX_AUTH_URL:-}" ]]; then
             echo "::error::SFDX_AUTH_URL is missing from the Salesforce-Scratch-Org environment."
             exit 1
@@ -54,12 +78,10 @@ jobs:
           AUTH_FILE="$RUNNER_TEMP/devhub-auth-url.txt"
           trap 'rm -f "$AUTH_FILE"' EXIT
           printf '%s' "$SFDX_AUTH_URL" > "$AUTH_FILE"
-
           sf org login sfdx-url \
             --sfdx-url-file "$AUTH_FILE" \
             --alias N7-DevHub \
             --set-default-dev-hub
-
           rm -f "$AUTH_FILE"
           trap - EXIT
 
@@ -70,14 +92,13 @@ jobs:
           DURATION_DAYS: ${{ inputs.duration_days }}
         run: |
           set -euo pipefail
-
           if ! [[ "$DURATION_DAYS" =~ ^(1|7|14|30)$ ]]; then
             echo "::error::Invalid scratch-org duration."
             exit 1
           fi
 
-          if [[ -n "$REQUESTED_USERNAME" ]] && ! [[ "$REQUESTED_USERNAME" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
-            echo "::error::Enter a valid email-style Salesforce username, or leave it blank."
+          if [[ -n "$REQUESTED_USERNAME" ]] && ! [[ "$REQUESTED_USERNAME" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+            echo "::error::Use a valid email-style Salesforce username, or leave the username input blank. The password is configured separately as an Environment secret."
             exit 1
           fi
 
@@ -86,7 +107,8 @@ jobs:
             "orgName": "N7 Knowledge Scratch Org",
             "edition": "Developer",
             "features": [
-              "Knowledge"
+              "Knowledge",
+              "EnableSetPasswordInApi"
             ],
             "settings": {
               "knowledgeSettings": {
@@ -113,7 +135,6 @@ jobs:
           REQUESTED_USERNAME: ${{ inputs.scratch_username }}
         run: |
           set -euo pipefail
-
           ORG_ALIAS="N7Knowledge-${GITHUB_RUN_ID}"
           echo "ORG_ALIAS=$ORG_ALIAS" >> "$GITHUB_ENV"
 
@@ -124,18 +145,15 @@ jobs:
             --duration-days "$DURATION_DAYS"
             --wait 60
           )
-
           if [[ -n "$REQUESTED_USERNAME" ]]; then
             CREATE_ARGS+=(--username "$REQUESTED_USERNAME")
           fi
-
           sf org create scratch "${CREATE_ARGS[@]}"
 
       - name: Verify Knowledge is available
         shell: bash
         run: |
           set -euo pipefail
-
           sf data query \
             --target-org "$ORG_ALIAS" \
             --use-tooling-api \
@@ -144,61 +162,146 @@ jobs:
 
           node <<'NODE'
           const fs = require("node:fs");
-          const result = JSON.parse(
-            fs.readFileSync(`${process.env.RUNNER_TEMP}/knowledge-check.json`, "utf8")
-          );
+          const result = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/knowledge-check.json", "utf8"));
           const records = result.result?.records ?? [];
-
           if (records.length === 0) {
             console.error("Knowledge__kav was not found. Knowledge verification failed.");
             process.exit(1);
           }
-
           console.log("PASS: Salesforce Knowledge object Knowledge__kav is available.");
           NODE
 
-      - name: Publish scratch-org details
+      - name: Set custom password and email login details
         shell: bash
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SCRATCH_ORG_PASSWORD: ${{ secrets.SCRATCH_ORG_PASSWORD }}
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/org-access-token.json" "$RUNNER_TEMP/scratch-admin.json" "$RUNNER_TEMP/org-display.json"' EXIT
+          npm install --prefix "$RUNNER_TEMP/n7-mailer" nodemailer --no-audit --no-fund
 
           sf org display --target-org "$ORG_ALIAS" --json > "$RUNNER_TEMP/org-display.json"
+          sf org auth show-access-token --target-org "$ORG_ALIAS" --json > "$RUNNER_TEMP/org-access-token.json"
+
+          SCRATCH_USERNAME="$(node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const org = data.result ?? data;
+            if (!org.username) process.exit(2);
+            process.stdout.write(org.username);
+          ' "$RUNNER_TEMP/org-display.json")"
+
+          sf data query \
+            --target-org "$ORG_ALIAS" \
+            --query "SELECT Id FROM User WHERE Username = '$SCRATCH_USERNAME' LIMIT 1" \
+            --json > "$RUNNER_TEMP/scratch-admin.json"
 
           node <<'NODE'
           const fs = require("node:fs");
-          const result = JSON.parse(
-            fs.readFileSync(`${process.env.RUNNER_TEMP}/org-display.json`, "utf8")
-          );
+          const path = require("node:path");
+          const { createRequire } = require("node:module");
+
+          async function main() {
+            const root = process.env.RUNNER_TEMP;
+            const readJson = (name) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
+            const orgData = readJson("org-display.json");
+            const org = orgData.result ?? orgData;
+            const tokenData = readJson("org-access-token.json");
+            const accessToken = tokenData.result?.accessToken;
+            const queryData = readJson("scratch-admin.json");
+            const userId = queryData.result?.records?.[0]?.Id;
+
+            if (!org.instanceUrl || !org.username || !accessToken || !userId) {
+              throw new Error("Could not resolve scratch org URL, username, access token, or admin user ID.");
+            }
+
+            const instanceUrl = org.instanceUrl.replace(/\/+$/, "");
+            const passwordUrl = instanceUrl + "/services/data/v68.0/sobjects/User/" + userId + "/password";
+            const passwordResponse = await fetch(passwordUrl, {
+              method: "POST",
+              headers: {
+                Authorization: "Bearer " + accessToken,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({ NewPassword: process.env.SCRATCH_ORG_PASSWORD })
+            });
+
+            if (passwordResponse.status !== 204) {
+              const responseText = await passwordResponse.text();
+              let detail = responseText;
+              try {
+                const parsed = JSON.parse(responseText);
+                detail = Array.isArray(parsed)
+                  ? parsed.map((item) => item.message || item.errorCode).join("; ")
+                  : (parsed.message || parsed.error || responseText);
+              } catch (_) {}
+              throw new Error("Salesforce password update failed (HTTP " + passwordResponse.status + "): " + detail);
+            }
+
+            const requireMailer = createRequire(path.join(root, "n7-mailer", "package.json"));
+            const nodemailer = requireMailer("nodemailer");
+            const sender = process.env.GMAIL_USER;
+            const recipient = process.env.ADMIN_EMAIL;
+            const transporter = nodemailer.createTransport({
+              host: "smtp.gmail.com",
+              port: 465,
+              secure: true,
+              auth: { user: sender, pass: process.env.GMAIL_APP_PASSWORD }
+            });
+
+            await transporter.verify();
+            await transporter.sendMail({
+              from: sender,
+              to: recipient,
+              subject: "Your Salesforce Knowledge Scratch Org login details",
+              text:
+                "Your Salesforce Knowledge scratch org is ready.\n\n" +
+                "Login URL: " + instanceUrl + "\n" +
+                "Username: " + org.username + "\n" +
+                "Password: " + process.env.SCRATCH_ORG_PASSWORD + "\n" +
+                "Scratch Org Alias: " + process.env.ORG_ALIAS + "\n" +
+                "Org ID: " + org.id + "\n" +
+                "Lifetime: " + process.env.DURATION_DAYS + " days\n" +
+                "Knowledge: enabled and verified\n\n" +
+                "Do not forward this email. Change the password after the demo if it is reused elsewhere."
+            });
+
+            console.log("PASS: Custom password was set successfully.");
+            console.log("PASS: Login details email was sent to " + recipient + ".");
+          }
+
+          main().catch((error) => {
+            console.error(error.message || "Password setup or email delivery failed.");
+            process.exit(1);
+          });
+          NODE
+
+      - name: Publish scratch-org details
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          sf org display --target-org "$ORG_ALIAS" --json > "$RUNNER_TEMP/org-display-final.json"
+          node <<'NODE'
+          const fs = require("node:fs");
+          const result = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/org-display-final.json", "utf8"));
           const org = result.result ?? result;
-
-          const alias = process.env.ORG_ALIAS;
-          const username = org.username ?? "not returned";
-          const orgId = org.id ?? "not returned";
-          const instanceUrl = org.instanceUrl ?? "not returned";
-          const duration = process.env.DURATION_DAYS;
-          const usernameMode = process.env.CUSTOM_USERNAME_REQUESTED === "true"
-            ? "Custom username supplied"
-            : "Salesforce-generated username";
-
-          console.log(`Alias: ${alias}`);
-          console.log(`Username: ${username}`);
-          console.log(`Org ID: ${orgId}`);
-          console.log(`Instance URL: ${instanceUrl}`);
-          console.log("Knowledge: verified");
-
           const summary = [
             "## Salesforce Knowledge scratch org created",
             "",
-            `- Dev Hub alias: N7-DevHub (selected Dev Hub: n7)`,
-            `- Scratch org alias: ${alias}`,
-            `- Username: ${username}`,
-            `- Username mode: ${usernameMode}`,
-            `- Org ID: ${orgId}`,
-            `- Instance URL: ${instanceUrl}`,
+            "- Dev Hub: n7",
+            "- Scratch org alias: " + process.env.ORG_ALIAS,
+            "- Username: " + org.username,
+            "- Login URL: " + org.instanceUrl,
             "- Knowledge: enabled and verified",
-            `- Lifetime: ${duration} days`,
+            "- Custom password: set and emailed (not displayed in this log)",
+            "- Notification email: sent",
+            "- Lifetime: " + process.env.DURATION_DAYS + " days",
             ""
           ].join("\n");
-
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          console.log("Scratch-org summary published. Password was not written to the workflow log.");
           NODE

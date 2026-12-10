@@ -1,4 +1,4 @@
-# N7 Salesforce Knowledge Scratch Org Automation
+#Salesforce Knowledge Scratch Org Automation
 
 A GitHub Actions workflow that provisions a Salesforce Developer Edition scratch org, enables Salesforce Knowledge, verifies that the Knowledge object is available, sets a custom password, and emails the access details using Gmail SMTP.
 

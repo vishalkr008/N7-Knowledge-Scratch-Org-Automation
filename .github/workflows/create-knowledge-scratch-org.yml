@@ -1,0 +1,608 @@
+name: Salesforce Knowledge Scratch Org Lifecycle
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Create a new org, or enroll an already-created org for automatic renewal"
+        required: true
+        type: choice
+        options:
+          - create
+          - adopt-existing
+        default: create
+      scratch_org_name:
+        description: "Custom display name for a newly-created scratch org (3-40 characters)"
+        required: true
+        type: string
+        default: "N7 Knowledge Developer Org"
+      scratch_username:
+        description: "Optional username for a manually-created org; leave blank to auto-generate"
+        required: false
+        type: string
+        default: ""
+      duration_days:
+        description: "Scratch org lifetime for a manually-created org"
+        required: true
+        type: choice
+        options:
+          - "1"
+          - "7"
+          - "14"
+          - "30"
+        default: "7"
+      existing_org_id:
+        description: "For adopt-existing only: Salesforce Org ID (15 or 18 characters) of the existing scratch org"
+        required: false
+        type: string
+        default: ""
+
+  schedule:
+    # Daily at 03:00 Asia/Kolkata. The workflow creates a replacement one day before expiry.
+    - cron: "0 3 * * *"
+      timezone: "Asia/Kolkata"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: n7-knowledge-scratch-org-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  scratch-org-lifecycle:
+    name: Check expiry, create replacement, configure Knowledge, and notify admin
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    environment:
+      name: Salesforce-Scratch-Org
+
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Salesforce CLI and email dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global @salesforce/cli
+          npm install --prefix "$RUNNER_TEMP/n7-mailer" nodemailer --no-audit --no-fund
+
+      - name: Validate required Environment secrets
+        shell: bash
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SCRATCH_ORG_PASSWORD: ${{ secrets.SCRATCH_ORG_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const required = ["ADMIN_EMAIL", "GMAIL_USER", "GMAIL_APP_PASSWORD", "SCRATCH_ORG_PASSWORD"];
+          const missing = required.filter((name) => !process.env[name]);
+          if (missing.length) {
+            console.error("Missing Salesforce-Scratch-Org Environment secrets: " + missing.join(", "));
+            process.exit(1);
+          }
+
+          const password = process.env.SCRATCH_ORG_PASSWORD;
+          if (password.length < 8 || !/[a-z]/.test(password) ||
+              !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+            console.error("SCRATCH_ORG_PASSWORD must be at least 8 characters and contain uppercase, lowercase, and numeric characters.");
+            process.exit(1);
+          }
+          console.log("PASS: Required secrets are configured. Secret values are not displayed.");
+          NODE
+
+      - name: Authenticate to Dev Hub n7
+        shell: bash
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SFDX_AUTH_URL:-}" ]]; then
+            echo "::error::SFDX_AUTH_URL is missing from the Salesforce-Scratch-Org environment."
+            exit 1
+          fi
+
+          AUTH_FILE="$RUNNER_TEMP/devhub-auth-url.txt"
+          trap 'rm -f "$AUTH_FILE"' EXIT
+          printf '%s' "$SFDX_AUTH_URL" > "$AUTH_FILE"
+          sf org login sfdx-url \
+            --sfdx-url-file "$AUTH_FILE" \
+            --alias N7-DevHub \
+            --set-default-dev-hub
+          rm -f "$AUTH_FILE"
+          trap - EXIT
+
+      - name: Enroll an existing scratch org for automatic renewal
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'adopt-existing' }}
+        shell: bash
+        env:
+          EXISTING_ORG_ID: ${{ inputs.existing_org_id }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const MARKER = "N7-KNOWLEDGE-SCRATCH-ORG";
+          const orgId = (process.env.EXISTING_ORG_ID || "").trim();
+
+          if (!/^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$/.test(orgId)) {
+            throw new Error("Enter the existing scratch org's 15- or 18-character Salesforce Org ID.");
+          }
+
+          function sf(args) {
+            try {
+              return execFileSync("sf", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+            } catch (error) {
+              const detail = (error.stderr || error.stdout || error.message || "Salesforce CLI command failed").toString();
+              throw new Error(detail.trim());
+            }
+          }
+
+          const shortId = orgId.slice(0, 15);
+          const query = `SELECT Id, ScratchOrg, OrgName, Description FROM ActiveScratchOrg WHERE ScratchOrg = '${shortId}'`;
+          const response = JSON.parse(sf(["data", "query", "--target-org", "N7-DevHub", "--query", query, "--json"]));
+          const records = response.result?.records ?? [];
+          if (records.length !== 1) {
+            throw new Error(`Expected one active scratch org for ${orgId}; found ${records.length}. Confirm the ID belongs to an active scratch org in Dev Hub n7.`);
+          }
+
+          const record = records[0];
+          if (!(record.Description || "").includes(MARKER)) {
+            const description = `${MARKER}; managed-by=GitHub-Actions`;
+            sf([
+              "data", "update", "record",
+              "--target-org", "N7-DevHub",
+              "--sobject", "ActiveScratchOrg",
+              "--record-id", record.Id,
+              "--values", `Description='${description}'`,
+              "--json"
+            ]);
+          }
+
+          const summary = [
+            "## Existing scratch org enrolled for automatic renewal",
+            "",
+            `- Org name: ${record.OrgName}`,
+            `- Salesforce Org ID: ${record.ScratchOrg}`,
+            "- Renewal check: daily at 03:00 Asia/Kolkata",
+            "- Replacement timing: one day before its recorded expiry",
+            ""
+          ].join("\n");
+          require("node:fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          console.log("PASS: Existing scratch org enrolled. It was not recreated or deleted.");
+          NODE
+
+      - name: Discover orgs expiring tomorrow and prepare creation plan
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          OPERATION: ${{ inputs.operation }}
+          REQUESTED_ORG_NAME: ${{ inputs.scratch_org_name }}
+          REQUESTED_USERNAME: ${{ inputs.scratch_username }}
+          REQUESTED_DURATION: ${{ inputs.duration_days }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+          const MARKER = "N7-KNOWLEDGE-SCRATCH-ORG";
+          const planPath = `${process.env.RUNNER_TEMP}/scratch-org-plan.json`;
+          const plan = [];
+
+          function sf(args) {
+            try {
+              return execFileSync("sf", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+            } catch (error) {
+              const detail = (error.stderr || error.stdout || error.message || "Salesforce CLI command failed").toString();
+              throw new Error(detail.trim());
+            }
+          }
+
+          function istDate(date) {
+            return new Intl.DateTimeFormat("en-CA", {
+              timeZone: "Asia/Kolkata",
+              year: "numeric",
+              month: "2-digit",
+              day: "2-digit"
+            }).format(date);
+          }
+
+          function addOneDay(dateString) {
+            const [year, month, day] = dateString.split("-").map(Number);
+            const date = new Date(Date.UTC(year, month - 1, day + 1));
+            return date.toISOString().slice(0, 10);
+          }
+
+          function updateDescription(record, description) {
+            sf([
+              "data", "update", "record",
+              "--target-org", "N7-DevHub",
+              "--sobject", "ActiveScratchOrg",
+              "--record-id", record.Id,
+              "--values", `Description='${description}'`,
+              "--json"
+            ]);
+            record.Description = description;
+          }
+
+          if (process.env.EVENT_NAME === "schedule") {
+            const query = [
+              "SELECT Id, OrgName, ScratchOrg, SignupUsername, SignupEmail,",
+              "SignupTrialDays, ExpirationDate, Features, Edition, Description",
+              "FROM ActiveScratchOrg"
+            ].join(" ");
+            const response = JSON.parse(sf(["data", "query", "--target-org", "N7-DevHub", "--query", query, "--json"]));
+            const records = response.result?.records ?? [];
+            const today = istDate(new Date());
+            const tomorrow = addOneDay(today);
+
+            // Backward compatibility: automatically enroll orgs created with the old default name.
+            // Orgs with custom names can be enrolled once using operation=adopt-existing.
+            for (const record of records) {
+              const description = record.Description || "";
+              if (!description.includes(MARKER) && record.OrgName === "N7 Knowledge Developer Org") {
+                updateDescription(record, `${MARKER}; managed-by=GitHub-Actions`);
+              }
+            }
+
+            const managedExpiring = records.filter((record) =>
+              (record.Description || "").includes(MARKER) &&
+              record.ExpirationDate === tomorrow &&
+              record.ScratchOrg
+            );
+
+            for (const record of managedExpiring) {
+              const parentOrgId = record.ScratchOrg;
+              const replacementAlreadyExists = records.some((candidate) =>
+                candidate.Id !== record.Id &&
+                (candidate.Description || "").includes(`replaces=${parentOrgId}`)
+              );
+
+              if (replacementAlreadyExists) {
+                console.log(`SKIP: A replacement for ${record.OrgName} (${parentOrgId}) already exists.`);
+                continue;
+              }
+
+              const parsedDuration = Number(record.SignupTrialDays);
+              const durationDays = Number.isInteger(parsedDuration) && parsedDuration >= 1 && parsedDuration <= 30
+                ? parsedDuration
+                : 7;
+              plan.push({
+                orgName: record.OrgName || "N7 Knowledge Developer Org",
+                durationDays,
+                requestedUsername: "",
+                sourceOrgId: parentOrgId,
+                sourceOrgName: record.OrgName || "Existing Knowledge scratch org",
+                sourceExpirationDate: record.ExpirationDate
+              });
+            }
+
+            console.log(`Dev Hub expiry scan: today=${today}, target expiry date=${tomorrow}.`);
+            console.log(`Managed orgs expiring tomorrow: ${managedExpiring.length}; replacements to create: ${plan.length}.`);
+          } else if (process.env.EVENT_NAME === "workflow_dispatch" && process.env.OPERATION === "create") {
+            const orgName = (process.env.REQUESTED_ORG_NAME || "").trim();
+            const username = (process.env.REQUESTED_USERNAME || "").trim();
+            const duration = (process.env.REQUESTED_DURATION || "").trim();
+
+            if (!/^(1|7|14|30)$/.test(duration)) {
+              throw new Error("Choose a valid scratch-org lifetime: 1, 7, 14, or 30 days.");
+            }
+            if (orgName.length < 3 || orgName.length > 40 ||
+                !/^[A-Za-z0-9][A-Za-z0-9 -]*[A-Za-z0-9]$/.test(orgName)) {
+              throw new Error("Scratch org name must be 3-40 characters, start and end with a letter or number, and contain only letters, numbers, spaces, or hyphens.");
+            }
+            if (username && !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(username)) {
+              throw new Error("Custom Salesforce username must be an email-style username, or leave it blank for auto-generation.");
+            }
+
+            plan.push({
+              orgName,
+              durationDays: Number(duration),
+              requestedUsername: username,
+              sourceOrgId: "",
+              sourceOrgName: "",
+              sourceExpirationDate: ""
+            });
+          } else {
+            console.log("Adoption operation selected. No new scratch org will be created in this run.");
+          }
+
+          fs.writeFileSync(planPath, JSON.stringify(plan, null, 2) + "\n");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_items=${plan.length > 0}\nitem_count=${plan.length}\n`);
+          console.log(`Creation plan prepared: ${plan.length} org(s).`);
+          NODE
+
+      - name: Create orgs, verify Knowledge, set password, and email admin
+        if: ${{ steps.plan.outputs.has_items == 'true' }}
+        shell: bash
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SCRATCH_ORG_PASSWORD: ${{ secrets.SCRATCH_ORG_PASSWORD }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/org-access-token.json" "$RUNNER_TEMP/org-display.json" "$RUNNER_TEMP/scratch-admin.json" "$RUNNER_TEMP/knowledge-check.json" "$RUNNER_TEMP/scratch-def-knowledge.json"' EXIT
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { execFileSync } = require("node:child_process");
+          const { createRequire } = require("node:module");
+          const MARKER = "N7-KNOWLEDGE-SCRATCH-ORG";
+          const root = process.env.RUNNER_TEMP;
+          const plan = JSON.parse(fs.readFileSync(path.join(root, "scratch-org-plan.json"), "utf8"));
+
+          function sf(args) {
+            try {
+              return execFileSync("sf", args, {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+                maxBuffer: 20 * 1024 * 1024
+              });
+            } catch (error) {
+              const detail = (error.stderr || error.stdout || error.message || "Salesforce CLI command failed").toString();
+              throw new Error(detail.trim());
+            }
+          }
+
+          function parseJsonFile(fileName) {
+            return JSON.parse(fs.readFileSync(path.join(root, fileName), "utf8"));
+          }
+
+          function safeSlug(value) {
+            return String(value).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 16) || "knowledge";
+          }
+
+          function escapeHtml(value) {
+            return String(value).replace(/[&<>"']/g, (character) => ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              "\"": "&quot;",
+              "'": "&#39;"
+            })[character]);
+          }
+
+          async function main() {
+            if (!plan.length) {
+              console.log("No scratch orgs are scheduled for creation.");
+              return;
+            }
+
+            const requireMailer = createRequire(path.join(root, "n7-mailer", "package.json"));
+            const nodemailer = requireMailer("nodemailer");
+            const transporter = nodemailer.createTransport({
+              host: "smtp.gmail.com",
+              port: 465,
+              secure: true,
+              auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD }
+            });
+            await transporter.verify();
+
+            for (let index = 0; index < plan.length; index += 1) {
+              const item = plan[index];
+              const durationDays = Number(item.durationDays);
+              const orgName = item.orgName;
+              const alias = `N7-${safeSlug(orgName)}-${process.env.GITHUB_RUN_ID}-${index + 1}`;
+              const description = item.sourceOrgId
+                ? `${MARKER}; managed-by=GitHub-Actions; replaces=${item.sourceOrgId}`
+                : `${MARKER}; managed-by=GitHub-Actions`;
+              const definitionPath = path.join(root, "scratch-def-knowledge.json");
+              const definition = {
+                orgName,
+                description,
+                edition: "Developer",
+                features: ["Knowledge", "EnableSetPasswordInApi"],
+                settings: {
+                  knowledgeSettings: {
+                    enableKnowledge: true,
+                    enableLightningKnowledge: true
+                  },
+                  lightningExperienceSettings: {
+                    enableS1DesktopEnabled: true
+                  }
+                }
+              };
+              fs.writeFileSync(definitionPath, JSON.stringify(definition, null, 2) + "\n");
+
+              const createArgs = [
+                "org", "create", "scratch",
+                "--target-dev-hub", "N7-DevHub",
+                "--definition-file", definitionPath,
+                "--alias", alias,
+                "--duration-days", String(durationDays),
+                "--wait", "60"
+              ];
+              if (item.requestedUsername) {
+                createArgs.push("--username", item.requestedUsername);
+              }
+
+              console.log(`Creating ${orgName} (${durationDays}-day lifetime) as ${alias}...`);
+              const createOutput = sf(createArgs);
+              if (createOutput.trim()) console.log(createOutput.trim());
+
+              const knowledgeOutput = sf([
+                "data", "query",
+                "--target-org", alias,
+                "--use-tooling-api",
+                "--query", "SELECT QualifiedApiName FROM EntityDefinition WHERE QualifiedApiName = 'Knowledge__kav'",
+                "--json"
+              ]);
+              const knowledgeResult = JSON.parse(knowledgeOutput);
+              if (!(knowledgeResult.result?.records ?? []).length) {
+                throw new Error(`Knowledge__kav was not found in newly-created org ${alias}.`);
+              }
+              console.log(`PASS: Knowledge is enabled and verified in ${alias}.`);
+
+              fs.writeFileSync(path.join(root, "org-display.json"), sf(["org", "display", "--target-org", alias, "--json"]));
+              fs.writeFileSync(path.join(root, "org-access-token.json"), sf(["org", "auth", "show-access-token", "--target-org", alias, "--json"]));
+              const orgData = parseJsonFile("org-display.json");
+              const org = orgData.result ?? orgData;
+              const tokenData = parseJsonFile("org-access-token.json");
+              const accessToken = tokenData.result?.accessToken;
+
+              if (!org.instanceUrl || !org.username || !accessToken || !org.id) {
+                throw new Error(`Could not resolve URL, username, Org ID, or access token for ${alias}.`);
+              }
+
+              const escapedUsername = org.username.replace(/'/g, "\\'");
+              const userQuery = `SELECT Id FROM User WHERE Username = '${escapedUsername}' LIMIT 1`;
+              fs.writeFileSync(path.join(root, "scratch-admin.json"), sf([
+                "data", "query", "--target-org", alias, "--query", userQuery, "--json"
+              ]));
+              const userResult = parseJsonFile("scratch-admin.json");
+              const userId = userResult.result?.records?.[0]?.Id;
+              if (!userId) {
+                throw new Error(`Could not find the scratch org administrator user for ${alias}.`);
+              }
+
+              const instanceUrl = org.instanceUrl.replace(/\/+$/, "");
+              const apiVersion = String(org.apiVersion || "68.0").replace(/^v/, "");
+              const passwordUrl = `${instanceUrl}/services/data/v${apiVersion}/sobjects/User/${userId}/password`;
+              const passwordResponse = await fetch(passwordUrl, {
+                method: "POST",
+                headers: {
+                  Authorization: "Bearer " + accessToken,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ NewPassword: process.env.SCRATCH_ORG_PASSWORD })
+              });
+
+              if (passwordResponse.status !== 204) {
+                const responseText = await passwordResponse.text();
+                let detail = responseText;
+                try {
+                  const parsed = JSON.parse(responseText);
+                  detail = Array.isArray(parsed)
+                    ? parsed.map((entry) => entry.message || entry.errorCode).join("; ")
+                    : (parsed.message || parsed.error || responseText);
+                } catch (_) {}
+                throw new Error(`Salesforce password update failed for ${alias} (HTTP ${passwordResponse.status}): ${detail}`);
+              }
+
+              const createdAt = new Date().toLocaleString("en-IN", {
+                timeZone: "Asia/Kolkata",
+                dateStyle: "medium",
+                timeStyle: "short"
+              });
+              const replacementNote = item.sourceOrgId
+                ? `Replacement for ${item.sourceOrgName} (Org ID ${item.sourceOrgId}, expiry ${item.sourceExpirationDate}).`
+                : "Initial Knowledge scratch org creation.";
+              const details = [
+                ["Org name", orgName],
+                ["Salesforce username", org.username],
+                ["Password", process.env.SCRATCH_ORG_PASSWORD],
+                ["Scratch org alias", alias],
+                ["Org ID", org.id],
+                ["Lifetime", `${durationDays} days`],
+                ["Knowledge", "Enabled and verified"],
+                ["Provisioned (IST)", createdAt],
+                ["Lifecycle", replacementNote]
+              ];
+              const detailRows = details.map(([label, value]) =>
+                "<tr>" +
+                  `<td style='padding:12px 14px;border-bottom:1px solid #e8edf3;color:#64748b;font-size:13px;width:38%;vertical-align:top;'>${escapeHtml(label)}</td>` +
+                  `<td style='padding:12px 14px;border-bottom:1px solid #e8edf3;color:#172b4d;font-size:14px;font-weight:600;word-break:break-word;'>${escapeHtml(value)}</td>` +
+                "</tr>"
+              ).join("");
+
+              const html = [
+                "<!doctype html><html><body style='margin:0;padding:24px;background:#f3f6fa;font-family:Arial,Helvetica,sans-serif;color:#172b4d;'>",
+                "<table role='presentation' cellpadding='0' cellspacing='0' border='0' width='100%' style='max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #e5eaf1;border-radius:12px;overflow:hidden;'>",
+                "<tr><td style='padding:26px 32px;background:#102a43;color:#ffffff;'>",
+                "<div style='font-size:12px;letter-spacing:1.5px;font-weight:700;color:#9fd3ff;'>N7 &nbsp;|&nbsp; SALESFORCE DEVOPS</div>",
+                "<div style='font-size:25px;line-height:1.3;font-weight:700;margin-top:12px;color:#ffffff;'>Your Salesforce org is ready</div>",
+                `<div style='font-size:14px;line-height:1.6;margin-top:7px;color:#d7e5f3;'>${escapeHtml(orgName)} has been provisioned successfully.</div>`,
+                "</td></tr>",
+                "<tr><td style='padding:28px 32px 10px;'>",
+                "<span style='display:inline-block;padding:7px 11px;border-radius:20px;background:#e8f7ee;color:#167344;font-size:12px;font-weight:700;'>READY &nbsp;•&nbsp; KNOWLEDGE VERIFIED</span>",
+                "<p style='font-size:15px;line-height:1.7;color:#334155;margin:18px 0 20px;'>Your Salesforce Knowledge scratch org has been created and configured. Use the access details below to sign in.</p>",
+                "<div style='font-size:12px;letter-spacing:1px;text-transform:uppercase;font-weight:700;color:#64748b;margin-bottom:10px;'>ORGANIZATION &amp; ACCESS DETAILS</div>",
+                "<table role='presentation' cellpadding='0' cellspacing='0' border='0' width='100%' style='border:1px solid #e8edf3;border-radius:8px;border-collapse:separate;border-spacing:0;'>",
+                detailRows,
+                "</table>",
+                "<table role='presentation' cellpadding='0' cellspacing='0' border='0' style='margin:24px 0 12px;'><tr><td bgcolor='#0176d3' style='border-radius:7px;'>",
+                `<a href='${escapeHtml(instanceUrl)}' style='display:inline-block;padding:13px 22px;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;'>Open Salesforce</a>`,
+                "</td></tr></table>",
+                `<div style='font-size:12px;line-height:1.6;color:#64748b;'>Login URL: <a href='${escapeHtml(instanceUrl)}' style='color:#0176d3;word-break:break-all;'>${escapeHtml(instanceUrl)}</a></div>`,
+                "</td></tr>",
+                "<tr><td style='padding:18px 32px 26px;'>",
+                "<table role='presentation' cellpadding='0' cellspacing='0' border='0' width='100%' style='background:#fff8e8;border:1px solid #f4dfad;border-radius:8px;'><tr><td style='padding:14px 16px;'>",
+                "<div style='font-size:13px;font-weight:700;color:#8a5a00;margin-bottom:5px;'>Security reminder</div>",
+                `<div style='font-size:12px;line-height:1.6;color:#73551b;'>This email contains login credentials. Keep it confidential, do not forward it, and change the password after your first sign-in. This scratch org will expire after ${escapeHtml(durationDays)} days.</div>`,
+                "</td></tr></table>",
+                "</td></tr>",
+                "<tr><td style='padding:17px 32px;background:#f8fafc;border-top:1px solid #e8edf3;font-size:11px;line-height:1.6;color:#8290a3;'>Automated notification from N7 Salesforce DevOps &nbsp;•&nbsp; Please do not reply to this email.</td></tr>",
+                "</table></body></html>"
+              ].join("");
+
+              const textBody = [
+                "N7 SALESFORCE DEVOPS",
+                "Your Salesforce Knowledge scratch org is ready.",
+                "",
+                "ORGANIZATION & ACCESS DETAILS",
+                `Org name: ${orgName}`,
+                `Login URL: ${instanceUrl}`,
+                `Salesforce username: ${org.username}`,
+                `Password: ${process.env.SCRATCH_ORG_PASSWORD}`,
+                `Scratch org alias: ${alias}`,
+                `Org ID: ${org.id}`,
+                `Lifetime: ${durationDays} days`,
+                "Knowledge: Enabled and verified",
+                `Provisioned (IST): ${createdAt}`,
+                `Lifecycle: ${replacementNote}`,
+                "",
+                "Security reminder: Keep these credentials confidential, do not forward this email, and change the password after your first sign-in.",
+                "",
+                "Automated notification from N7 Salesforce DevOps."
+              ].join("\n");
+
+              await transporter.sendMail({
+                from: { name: "N7 Salesforce DevOps", address: process.env.GMAIL_USER },
+                to: process.env.ADMIN_EMAIL,
+                replyTo: process.env.GMAIL_USER,
+                subject: `${orgName} | Salesforce Scratch Org Access Details`,
+                text: textBody,
+                html
+              });
+
+              const summary = [
+                `## Salesforce Knowledge scratch org created: ${orgName}`,
+                "",
+                `- Scratch org alias: ${alias}`,
+                `- Username: ${org.username}`,
+                `- Login URL: ${instanceUrl}`,
+                `- Org ID: ${org.id}`,
+                `- Knowledge: enabled and verified`,
+                `- Password: set and emailed securely (not displayed in logs)`,
+                `- Notification: sent to ${process.env.ADMIN_EMAIL}`,
+                `- Lifetime: ${durationDays} days`,
+                `- Lifecycle: ${replacementNote}`,
+                ""
+              ].join("\n");
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+              console.log(`PASS: ${alias} created, Knowledge verified, password set, and admin email sent.`);
+            }
+          }
+
+          main().catch((error) => {
+            console.error(error.message || "Scratch org creation, configuration, or email delivery failed.");
+            process.exit(1);
+          });
+          NODE
+
+      - name: Report when no replacement is due
+        if: ${{ steps.plan.outputs.has_items != 'true' && github.event_name == 'schedule' }}
+        shell: bash
+        run: |
+          {
+            echo "## Scratch org lifecycle check"
+            echo
+            echo "No managed Knowledge scratch org is due to expire tomorrow. No replacement org was created."
+          } >> "$GITHUB_STEP_SUMMARY"
+

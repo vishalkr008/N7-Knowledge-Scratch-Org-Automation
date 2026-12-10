@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "Create a new org, or enroll an already-created org for automatic renewal"
+        description: "Create a new org, enroll an existing org, or scan and renew orgs expiring tomorrow"
         required: true
         type: choice
         options:
           - create
           - adopt-existing
+          - renewal-scan
         default: create
       scratch_org_name:
         description: "Custom display name for a newly-created scratch org (3-40 characters)"
@@ -226,7 +227,11 @@ jobs:
             return String(value ?? "Not recorded").replace(/[|]/g, "\\|").replace(/[\r\n]+/g, " ");
           }
 
-          if (process.env.EVENT_NAME === "schedule") {
+          const isScheduledScan = process.env.EVENT_NAME === "schedule";
+          const isManualRenewalScan = process.env.EVENT_NAME === "workflow_dispatch" &&
+            process.env.OPERATION === "renewal-scan";
+
+          if (isScheduledScan || isManualRenewalScan) {
             // Inventory the complete active scratch-org list from Dev Hub before deciding what to renew.
             const query = [
               "SELECT Id, OrgName, ScratchOrg, SignupUsername, SignupEmail,",
@@ -317,10 +322,9 @@ jobs:
               }
 
               const owner = ownersById.get(record.OwnerId) || {};
-              const parsedDuration = Number(record.SignupTrialDays);
-              const durationDays = Number.isInteger(parsedDuration) && parsedDuration >= 1 && parsedDuration <= 30
-                ? parsedDuration
-                : 7;
+              // Renewals receive the maximum supported 30-day lifetime. Reusing a 1-day
+              // source lifetime would create a replacement that expires almost immediately.
+              const durationDays = 30;
 
               plan.push({
                 orgName: record.OrgName || "N7 Knowledge Developer Org",
@@ -340,6 +344,7 @@ jobs:
             }
 
             console.log(`Dev Hub inventory: ${records.length} active scratch org(s).`);
+            console.log(`Scan mode: ${isScheduledScan ? "scheduled" : "manual renewal scan"}.`);
             console.log(`Expiry scan: today=${today}; replacement target=${tomorrow}.`);
             console.log(`Orgs expiring tomorrow: ${expiringTomorrow.length}; new replacements required: ${plan.length}.`);
           } else if (process.env.EVENT_NAME === "workflow_dispatch" && process.env.OPERATION === "create") {
@@ -713,7 +718,7 @@ jobs:
           NODE
 
       - name: Report when no replacement is due
-        if: ${{ steps.plan.outputs.has_items != 'true' && github.event_name == 'schedule' }}
+        if: ${{ steps.plan.outputs.has_items != 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'renewal-scan')) }}
         shell: bash
         run: |
           {
@@ -721,4 +726,3 @@ jobs:
             echo
             echo "No active scratch org in N7-DevHub is due to expire tomorrow. No replacement org was created."
           } >> "$GITHUB_STEP_SUMMARY"
-

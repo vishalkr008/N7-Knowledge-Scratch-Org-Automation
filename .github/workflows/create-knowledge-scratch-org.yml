@@ -51,7 +51,7 @@ concurrency:
 
 jobs:
   scratch-org-lifecycle:
-    name: Check expiry, create replacement, configure Knowledge, and notify admin
+    name: Inventory all orgs, renew tomorrow-expiring orgs, and notify admin
     runs-on: ubuntu-latest
     timeout-minutes: 360
     environment:
@@ -176,7 +176,7 @@ jobs:
           console.log("PASS: Existing scratch org enrolled. It was not recreated or deleted.");
           NODE
 
-      - name: Discover orgs expiring tomorrow and prepare creation plan
+      - name: Inventory all scratch orgs and prepare one-day-before-expiry replacements
         id: plan
         shell: bash
         env:
@@ -196,7 +196,11 @@ jobs:
 
           function sf(args) {
             try {
-              return execFileSync("sf", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+              return execFileSync("sf", args, {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+                maxBuffer: 20 * 1024 * 1024
+              });
             } catch (error) {
               const detail = (error.stderr || error.stdout || error.message || "Salesforce CLI command failed").toString();
               throw new Error(detail.trim());
@@ -218,45 +222,89 @@ jobs:
             return date.toISOString().slice(0, 10);
           }
 
-          function updateDescription(record, description) {
-            sf([
-              "data", "update", "record",
-              "--target-org", "N7-DevHub",
-              "--sobject", "ActiveScratchOrg",
-              "--record-id", record.Id,
-              "--values", `Description='${description}'`,
-              "--json"
-            ]);
-            record.Description = description;
+          function markdownCell(value) {
+            return String(value ?? "Not recorded").replace(/[|]/g, "\\|").replace(/[\r\n]+/g, " ");
           }
 
           if (process.env.EVENT_NAME === "schedule") {
+            // Inventory the complete active scratch-org list from Dev Hub before deciding what to renew.
             const query = [
               "SELECT Id, OrgName, ScratchOrg, SignupUsername, SignupEmail,",
-              "SignupTrialDays, ExpirationDate, Features, Edition, Description",
-              "FROM ActiveScratchOrg"
+              "SignupTrialDays, ExpirationDate, Features, Edition, Description,",
+              "OwnerId, CreatedDate, LastLoginDate, SignupInstance",
+              "FROM ActiveScratchOrg ORDER BY ExpirationDate ASC"
             ].join(" ");
-            const response = JSON.parse(sf(["data", "query", "--target-org", "N7-DevHub", "--query", query, "--json"]));
+            const response = JSON.parse(sf([
+              "data", "query", "--target-org", "N7-DevHub", "--query", query, "--json"
+            ]));
             const records = response.result?.records ?? [];
             const today = istDate(new Date());
             const tomorrow = addOneDay(today);
 
-            // Backward compatibility: automatically enroll orgs created with the old default name.
-            // Orgs with custom names can be enrolled once using operation=adopt-existing.
-            for (const record of records) {
-              const description = record.Description || "";
-              if (!description.includes(MARKER) && record.OrgName === "N7 Knowledge Developer Org") {
-                updateDescription(record, `${MARKER}; managed-by=GitHub-Actions`);
+            // Resolve the Dev Hub owner/developer's display name and email for every active org.
+            const ownerIds = [...new Set(records
+              .map((record) => record.OwnerId)
+              .filter((id) => /^[A-Za-z0-9]{15,18}$/.test(id || "")))];
+            const ownersById = new Map();
+
+            if (ownerIds.length) {
+              const idList = ownerIds.map((id) => `'${id}'`).join(",");
+              const ownerQuery = `SELECT Id, Name, FirstName, LastName, Email FROM User WHERE Id IN (${idList})`;
+              const ownerResponse = JSON.parse(sf([
+                "data", "query", "--target-org", "N7-DevHub", "--query", ownerQuery, "--json"
+              ]));
+              for (const user of (ownerResponse.result?.records ?? [])) {
+                ownersById.set(user.Id, user);
               }
             }
 
-            const managedExpiring = records.filter((record) =>
-              (record.Description || "").includes(MARKER) &&
-              record.ExpirationDate === tomorrow &&
-              record.ScratchOrg
+            const inventory = records.map((record) => {
+              const owner = ownersById.get(record.OwnerId) || {};
+              const expiry = record.ExpirationDate || "";
+              const daysRemaining = expiry
+                ? Math.round((Date.parse(`${expiry}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000)
+                : "Unknown";
+              return {
+                orgName: record.OrgName || "Unnamed scratch org",
+                orgId: record.ScratchOrg || "Not recorded",
+                expiry: expiry || "Not recorded",
+                daysRemaining,
+                developerName: owner.Name || "Not available",
+                developerEmail: owner.Email || "Not available",
+                adminUsername: record.SignupUsername || "Not recorded",
+                adminEmail: record.SignupEmail || "Not recorded",
+                edition: record.Edition || "Not recorded",
+                features: record.Features || "Not recorded",
+                lastLogin: record.LastLoginDate || "Not recorded",
+                createdDate: record.CreatedDate || "Not recorded"
+              };
+            });
+
+            const inventoryLines = [
+              "## N7 Dev Hub - active scratch org inventory",
+              "",
+              `- Scan date (IST): ${today}`,
+              `- Active scratch orgs found: ${records.length}`,
+              `- Replacement target expiry date: ${tomorrow}`,
+              "",
+              "| Scratch org | Org ID | Created | Expiry | Days left | Developer / owner | Developer email | Admin username | Admin email | Edition | Features | Last login |",
+              "|---|---|---|---|---:|---|---|---|---|---|---|---|",
+              ...inventory.map((item) => `| ${[
+                item.orgName, item.orgId, item.createdDate, item.expiry, item.daysRemaining,
+                item.developerName, item.developerEmail, item.adminUsername,
+                item.adminEmail, item.edition, item.features, item.lastLogin
+              ].map(markdownCell).join(" | ")} |`),
+              ""
+            ].join("\n");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, inventoryLines);
+
+            // Every active scratch org in this Dev Hub is considered. Only orgs expiring tomorrow are renewed.
+            // A replacement marker makes the operation idempotent if GitHub retries the scheduled workflow.
+            const expiringTomorrow = records.filter((record) =>
+              record.ExpirationDate === tomorrow && record.ScratchOrg
             );
 
-            for (const record of managedExpiring) {
+            for (const record of expiringTomorrow) {
               const parentOrgId = record.ScratchOrg;
               const replacementAlreadyExists = records.some((candidate) =>
                 candidate.Id !== record.Id &&
@@ -268,22 +316,32 @@ jobs:
                 continue;
               }
 
+              const owner = ownersById.get(record.OwnerId) || {};
               const parsedDuration = Number(record.SignupTrialDays);
               const durationDays = Number.isInteger(parsedDuration) && parsedDuration >= 1 && parsedDuration <= 30
                 ? parsedDuration
                 : 7;
+
               plan.push({
                 orgName: record.OrgName || "N7 Knowledge Developer Org",
                 durationDays,
                 requestedUsername: "",
                 sourceOrgId: parentOrgId,
-                sourceOrgName: record.OrgName || "Existing Knowledge scratch org",
-                sourceExpirationDate: record.ExpirationDate
+                sourceOrgName: record.OrgName || "Existing scratch org",
+                sourceExpirationDate: record.ExpirationDate,
+                sourceAdminUsername: record.SignupUsername || "",
+                sourceAdminEmail: record.SignupEmail || "",
+                developerName: owner.Name || "",
+                developerEmail: owner.Email || "",
+                sourceEdition: record.Edition || "Developer",
+                sourceFeatures: record.Features || "",
+                sourceLastLoginDate: record.LastLoginDate || ""
               });
             }
 
-            console.log(`Dev Hub expiry scan: today=${today}, target expiry date=${tomorrow}.`);
-            console.log(`Managed orgs expiring tomorrow: ${managedExpiring.length}; replacements to create: ${plan.length}.`);
+            console.log(`Dev Hub inventory: ${records.length} active scratch org(s).`);
+            console.log(`Expiry scan: today=${today}; replacement target=${tomorrow}.`);
+            console.log(`Orgs expiring tomorrow: ${expiringTomorrow.length}; new replacements required: ${plan.length}.`);
           } else if (process.env.EVENT_NAME === "workflow_dispatch" && process.env.OPERATION === "create") {
             const orgName = (process.env.REQUESTED_ORG_NAME || "").trim();
             const username = (process.env.REQUESTED_USERNAME || "").trim();
@@ -306,7 +364,14 @@ jobs:
               requestedUsername: username,
               sourceOrgId: "",
               sourceOrgName: "",
-              sourceExpirationDate: ""
+              sourceExpirationDate: "",
+              sourceAdminUsername: "",
+              sourceAdminEmail: "",
+              developerName: "",
+              developerEmail: "",
+              sourceEdition: "Developer",
+              sourceFeatures: "",
+              sourceLastLoginDate: ""
             });
           } else {
             console.log("Adoption operation selected. No new scratch org will be created in this run.");
@@ -393,11 +458,23 @@ jobs:
                 ? `${MARKER}; managed-by=GitHub-Actions; replaces=${item.sourceOrgId}`
                 : `${MARKER}; managed-by=GitHub-Actions`;
               const definitionPath = path.join(root, "scratch-def-knowledge.json");
+              const inheritedFeatures = String(item.sourceFeatures || "")
+                .split(/[;,]/)
+                .map((feature) => feature.trim())
+                .filter(Boolean);
+              const features = [...new Set([
+                ...inheritedFeatures,
+                "Knowledge",
+                "EnableSetPasswordInApi"
+              ])];
               const definition = {
                 orgName,
                 description,
-                edition: "Developer",
-                features: ["Knowledge", "EnableSetPasswordInApi"],
+                edition: item.sourceEdition || "Developer",
+                ...(item.sourceAdminEmail || item.developerEmail
+                  ? { adminEmail: item.sourceAdminEmail || item.developerEmail }
+                  : {}),
+                features,
                 settings: {
                   knowledgeSettings: {
                     enableKnowledge: true,
@@ -451,12 +528,13 @@ jobs:
               }
 
               const escapedUsername = org.username.replace(/'/g, "\\'");
-              const userQuery = `SELECT Id FROM User WHERE Username = '${escapedUsername}' LIMIT 1`;
+              const userQuery = `SELECT Id, Name, FirstName, LastName, Email, Username FROM User WHERE Username = '${escapedUsername}' LIMIT 1`;
               fs.writeFileSync(path.join(root, "scratch-admin.json"), sf([
                 "data", "query", "--target-org", alias, "--query", userQuery, "--json"
               ]));
               const userResult = parseJsonFile("scratch-admin.json");
-              const userId = userResult.result?.records?.[0]?.Id;
+              const adminUser = userResult.result?.records?.[0];
+              const userId = adminUser?.Id;
               if (!userId) {
                 throw new Error(`Could not find the scratch org administrator user for ${alias}.`);
               }
@@ -490,18 +568,42 @@ jobs:
                 dateStyle: "medium",
                 timeStyle: "short"
               });
+              const newOrgIdForQuery = org.id.slice(0, 15);
+              const newOrgMetadataQuery = `SELECT ExpirationDate, SignupUsername, SignupEmail, Edition FROM ActiveScratchOrg WHERE ScratchOrg = '${newOrgIdForQuery}'`;
+              let newOrgMetadata = {};
+              try {
+                const newOrgMetadataResponse = JSON.parse(sf([
+                  "data", "query", "--target-org", "N7-DevHub",
+                  "--query", newOrgMetadataQuery, "--json"
+                ]));
+                newOrgMetadata = newOrgMetadataResponse.result?.records?.[0] || {};
+              } catch (metadataError) {
+                console.warn(`WARNING: Could not retrieve the new org expiry metadata for ${alias}: ${metadataError.message}`);
+              }
+              const newAdminName = [adminUser.FirstName, adminUser.LastName].filter(Boolean).join(" ") || adminUser.Name || "Not recorded";
+              const newAdminEmail = adminUser.Email || item.sourceAdminEmail || item.developerEmail || "Not recorded";
               const replacementNote = item.sourceOrgId
                 ? `Replacement for ${item.sourceOrgName} (Org ID ${item.sourceOrgId}, expiry ${item.sourceExpirationDate}).`
                 : "Initial Knowledge scratch org creation.";
               const details = [
                 ["Org name", orgName],
-                ["Salesforce username", org.username],
+                ["Developer / owner name", item.developerName || "Not recorded"],
+                ["Developer / owner email", item.developerEmail || "Not recorded"],
+                ["Previous org admin username", item.sourceAdminUsername || "Not recorded"],
+                ["Previous org admin email", item.sourceAdminEmail || "Not recorded"],
+                ["New org admin name", newAdminName],
+                ["New org admin email", newAdminEmail],
+                ["New Salesforce username", org.username],
                 ["Password", process.env.SCRATCH_ORG_PASSWORD],
                 ["Scratch org alias", alias],
                 ["Org ID", org.id],
+                ["Edition", newOrgMetadata.Edition || item.sourceEdition || "Developer"],
+                ["Features", features.join(", ")],
                 ["Lifetime", `${durationDays} days`],
+                ["Expiry date", newOrgMetadata.ExpirationDate || "Check Active Scratch Orgs in Dev Hub"],
                 ["Knowledge", "Enabled and verified"],
                 ["Provisioned (IST)", createdAt],
+                ["Last login on previous org", item.sourceLastLoginDate || "Not recorded"],
                 ["Lifecycle", replacementNote]
               ];
               const detailRows = details.map(([label, value]) =>
@@ -516,12 +618,12 @@ jobs:
                 "<table role='presentation' cellpadding='0' cellspacing='0' border='0' width='100%' style='max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #e5eaf1;border-radius:12px;overflow:hidden;'>",
                 "<tr><td style='padding:26px 32px;background:#102a43;color:#ffffff;'>",
                 "<div style='font-size:12px;letter-spacing:1.5px;font-weight:700;color:#9fd3ff;'>N7 &nbsp;|&nbsp; SALESFORCE DEVOPS</div>",
-                "<div style='font-size:25px;line-height:1.3;font-weight:700;margin-top:12px;color:#ffffff;'>Your Salesforce org is ready</div>",
+                `<div style='font-size:25px;line-height:1.3;font-weight:700;margin-top:12px;color:#ffffff;'>${item.sourceOrgId ? "Replacement Salesforce org is ready" : "Your Salesforce org is ready"}</div>`,
                 `<div style='font-size:14px;line-height:1.6;margin-top:7px;color:#d7e5f3;'>${escapeHtml(orgName)} has been provisioned successfully.</div>`,
                 "</td></tr>",
                 "<tr><td style='padding:28px 32px 10px;'>",
                 "<span style='display:inline-block;padding:7px 11px;border-radius:20px;background:#e8f7ee;color:#167344;font-size:12px;font-weight:700;'>READY &nbsp;•&nbsp; KNOWLEDGE VERIFIED</span>",
-                "<p style='font-size:15px;line-height:1.7;color:#334155;margin:18px 0 20px;'>Your Salesforce Knowledge scratch org has been created and configured. Use the access details below to sign in.</p>",
+                "<p style='font-size:15px;line-height:1.7;color:#334155;margin:18px 0 20px;'>Your Salesforce Knowledge scratch org has been created and configured. Developer details, previous-org details, and the new administrator login are listed below.</p>",
                 "<div style='font-size:12px;letter-spacing:1px;text-transform:uppercase;font-weight:700;color:#64748b;margin-bottom:10px;'>ORGANIZATION &amp; ACCESS DETAILS</div>",
                 "<table role='presentation' cellpadding='0' cellspacing='0' border='0' width='100%' style='border:1px solid #e8edf3;border-radius:8px;border-collapse:separate;border-spacing:0;'>",
                 detailRows,
@@ -547,14 +649,24 @@ jobs:
                 "",
                 "ORGANIZATION & ACCESS DETAILS",
                 `Org name: ${orgName}`,
+                `Developer / owner name: ${item.developerName || "Not recorded"}`,
+                `Developer / owner email: ${item.developerEmail || "Not recorded"}`,
+                `Previous org admin username: ${item.sourceAdminUsername || "Not recorded"}`,
+                `Previous org admin email: ${item.sourceAdminEmail || "Not recorded"}`,
+                `New org admin name: ${newAdminName}`,
+                `New org admin email: ${newAdminEmail}`,
                 `Login URL: ${instanceUrl}`,
-                `Salesforce username: ${org.username}`,
+                `New Salesforce username: ${org.username}`,
                 `Password: ${process.env.SCRATCH_ORG_PASSWORD}`,
                 `Scratch org alias: ${alias}`,
                 `Org ID: ${org.id}`,
+                `Edition: ${newOrgMetadata.Edition || item.sourceEdition || "Developer"}`,
+                `Features: ${features.join(", ")}`,
                 `Lifetime: ${durationDays} days`,
+                `Expiry date: ${newOrgMetadata.ExpirationDate || "Check Active Scratch Orgs in Dev Hub"}`,
                 "Knowledge: Enabled and verified",
                 `Provisioned (IST): ${createdAt}`,
+                `Last login on previous org: ${item.sourceLastLoginDate || "Not recorded"}`,
                 `Lifecycle: ${replacementNote}`,
                 "",
                 "Security reminder: Keep these credentials confidential, do not forward this email, and change the password after your first sign-in.",
@@ -576,8 +688,12 @@ jobs:
                 "",
                 `- Scratch org alias: ${alias}`,
                 `- Username: ${org.username}`,
+                `- Admin name: ${newAdminName}`,
+                `- Admin email: ${newAdminEmail}`,
+                `- Developer / owner: ${item.developerName || "Not recorded"} (${item.developerEmail || "Not recorded"})`,
                 `- Login URL: ${instanceUrl}`,
                 `- Org ID: ${org.id}`,
+                `- Expiry date: ${newOrgMetadata.ExpirationDate || "Check Dev Hub"}`,
                 `- Knowledge: enabled and verified`,
                 `- Password: set and emailed securely (not displayed in logs)`,
                 `- Notification: sent to ${process.env.ADMIN_EMAIL}`,
@@ -603,6 +719,6 @@ jobs:
           {
             echo "## Scratch org lifecycle check"
             echo
-            echo "No managed Knowledge scratch org is due to expire tomorrow. No replacement org was created."
+            echo "No active scratch org in N7-DevHub is due to expire tomorrow. No replacement org was created."
           } >> "$GITHUB_STEP_SUMMARY"
 
